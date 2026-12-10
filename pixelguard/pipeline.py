@@ -1,11 +1,13 @@
 """Batch de-identification pipeline.
 
 Per file:  read -> harvest identifiers -> clean pixels -> clean metadata ->
-write -> re-read and audit -> quarantine failures.
+write to a ``.partial`` file -> re-read and audit -> publish or quarantine.
 
-The pipeline fails closed: a file that raises an error is never written to
-the output folder, and a file that fails the audit is moved to
-``_quarantine/`` instead of the clean output.
+The pipeline fails closed: a file only appears under its final name once it
+has been audited. A file that raises an error (including a crash during the
+audit) is never left in the output folder, and a file that fails the audit
+is moved to ``_quarantine/`` instead of the clean output. ``.partial`` files
+left by a killed process are never picked up as DICOM input.
 """
 
 from __future__ import annotations
@@ -64,6 +66,7 @@ def process_file(src: Path, out_root: Path, cfg: Config, engine: OCREngine | Non
                  extra_known: KnownIdentifiers | None = None, preview_dir: Path | None = None) -> dict:
     t_start = time.perf_counter()
     timings: dict[str, float] = {}
+    tmp: Path | None = None
     rec: dict = {
         "index": index,
         "input_ref": cfg.hmac_hex("path:" + str(src)),
@@ -135,14 +138,13 @@ def process_file(src: Path, out_root: Path, cfg: Config, engine: OCREngine | Non
         rel = Path(meta.pseudo_patient_id) / f"{ds.SOPInstanceUID}.dcm"
         dst = out_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.with_suffix(".tmp")
+        tmp = dst.parent / (dst.name + ".partial")
         ds.save_as(str(tmp), enforce_file_format=True)
-        os.replace(tmp, dst)
         timings["write"] = time.perf_counter() - t
 
-        # ---- audit (on the file as written)
+        # ---- audit (on the file as written, before it is published)
         def run_audit() -> list[Check]:
-            written = pydicom.dcmread(str(dst))
+            written = pydicom.dcmread(str(tmp))
             out = audit_metadata(written, known, cfg, original_uids=meta.original_uids, pseudonyms=meta.pseudonyms)
             if pr is not None and pr.skipped_reason:
                 out.append(Check("pixel.residual_text", FAIL, f"pixel cleaning not possible: {pr.skipped_reason}"))
@@ -162,10 +164,9 @@ def process_file(src: Path, out_root: Path, cfg: Config, engine: OCREngine | Non
                 from .pixel import remediate
 
                 t = time.perf_counter()
-                fixed = pydicom.dcmread(str(dst))
+                fixed = pydicom.dcmread(str(tmp))
                 n = remediate(fixed, pr, [d["bbox"] for d in resid.details if "bbox" in d], cfg, keep_previews=preview_dir is not None)
                 fixed.save_as(str(tmp), enforce_file_format=True)
-                os.replace(tmp, dst)
                 checks = run_audit()
                 timings["remediation"] = time.perf_counter() - t
                 rec["remediation"] = {"regions_redacted": n, "first_audit": resid.message}
@@ -174,7 +175,7 @@ def process_file(src: Path, out_root: Path, cfg: Config, engine: OCREngine | Non
                 from .pixel import load_pixels, preview_u8
 
                 try:
-                    written = pydicom.dcmread(str(dst))
+                    written = pydicom.dcmread(str(tmp))
                     a, _ = load_pixels(written)
                     _save_png(preview_u8(a, written), preview_dir / f"{index:05d}_after.png")
                 except Exception:
@@ -190,16 +191,24 @@ def process_file(src: Path, out_root: Path, cfg: Config, engine: OCREngine | Non
         if rec["status"] == FAIL and cfg.quarantine_failures:
             q = out_root / "_quarantine" / rel
             q.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dst), q)
+            shutil.move(str(tmp), q)
             _rmdir_if_empty(dst.parent)
             rec["output"] = str(Path("_quarantine") / rel).replace("\\", "/")
             rec["quarantined"] = True
         else:
+            os.replace(tmp, dst)
             rec["output"] = str(rel).replace("\\", "/")
-    except Exception as exc:  # fail closed
+    except Exception as exc:  # fail closed: never leave an unaudited file behind
         rec["status"] = "ERROR"
+        rec["output"] = None
         rec["error"] = f"{type(exc).__name__}: {exc}"
         rec["traceback"] = traceback.format_exc(limit=4)
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _rmdir_if_empty(tmp.parent)
     finally:
         timings["total"] = time.perf_counter() - t_start
         for k in list(timings):
@@ -249,7 +258,10 @@ def run_batch(inputs: list[Path], out_root: Path, cfg: Config, *, engine: OCREng
         with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init, initargs=(cfg.ocr_languages, need_ocr)) as pool:
             futs = {pool.submit(_worker_run, (src, out_root, cfg, i, extra_known, preview_dir)): i for i, src in enumerate(inputs)}
             for fut in as_completed(futs):
-                rec = fut.result()
+                try:
+                    rec = fut.result()
+                except Exception as exc:  # worker died (e.g. out of memory): record it, keep going
+                    rec = _crashed_record(futs[fut], inputs[futs[fut]], cfg, exc)
                 records.append(rec)
                 if progress:
                     progress(len(records), len(inputs), rec)
@@ -275,6 +287,22 @@ def run_batch(inputs: list[Path], out_root: Path, cfg: Config, *, engine: OCREng
         "config": cfg.public_dict(),
         "summary": summarize(records, elapsed),
         "files": records,
+    }
+
+
+def _crashed_record(index: int, src: Path, cfg: Config, exc: BaseException) -> dict:
+    return {
+        "index": index,
+        "input_ref": cfg.hmac_hex("path:" + str(src)),
+        "input_name": None,
+        "input_bytes": None,
+        "status": "ERROR",
+        "output": None,
+        "checks": [],
+        "metadata_changes": [],
+        "pixel": None,
+        "timings": {"total": 0.0},
+        "error": f"worker process failed: {type(exc).__name__}: {exc}",
     }
 
 

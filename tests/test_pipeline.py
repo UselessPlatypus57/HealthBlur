@@ -117,3 +117,57 @@ def test_remediation_fixes_leak_found_by_audit(synth_dir, gt_engine, truths, tmp
 
     rec2 = process_file(synth_dir / name, tmp_path / "out2", Config(text_policy=TextPolicy.TARGETED, remediate=False), _BlindFirstOCR(gt_engine))
     assert rec2["status"] == "FAIL" and rec2["output"].startswith("_quarantine/")
+
+
+def test_no_partial_files_left_after_a_batch(synth_dir, gt_engine, tmp_path):
+    run_batch(discover([synth_dir]), tmp_path / "out", Config(), engine=gt_engine)
+    assert not list((tmp_path / "out").rglob("*.partial"))
+
+
+def test_crash_during_audit_leaves_no_unaudited_output(synth_dir, gt_engine, truths, tmp_path, monkeypatch):
+    import pixelguard.pipeline as pl
+
+    def boom(*a, **k):
+        raise RuntimeError("OCR backend crashed")
+
+    monkeypatch.setattr(pl, "audit_pixels", boom)
+    name = sorted(truths)[0]
+    rec = process_file(synth_dir / name, tmp_path / "out", Config(), gt_engine)
+    assert rec["status"] == "ERROR" and rec["output"] is None
+    assert "OCR backend crashed" in rec["error"]
+    left = [p for p in (tmp_path / "out").rglob("*") if p.is_file()]
+    assert left == [], left  # neither the file nor its .partial survives
+
+
+def test_crashed_worker_is_recorded_and_batch_continues(synth_dir, tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    import pixelguard.pipeline as pl
+
+    class FakePool:
+        """Stands in for ProcessPoolExecutor; the second job's worker 'dies'."""
+
+        def __init__(self, *a, **k):
+            self.n = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def submit(self, fn, args):
+            fut, self.n = Future(), self.n + 1
+            if self.n == 2:
+                fut.set_exception(RuntimeError("A process in the process pool was terminated abruptly"))
+            else:
+                fut.set_result(fn(args))
+            return fut
+
+    monkeypatch.setattr(pl, "ProcessPoolExecutor", FakePool)
+    inputs = discover([synth_dir])[:3]
+    rep = run_batch(inputs, tmp_path / "out", Config(clean_pixels=False, verify=False), workers=2)
+    assert [r["index"] for r in rep["files"]] == [0, 1, 2]
+    assert rep["files"][1]["status"] == "ERROR" and "worker process failed" in rep["files"][1]["error"]
+    assert rep["summary"]["status_counts"]["ERROR"] == 1
+    assert all(r["status"] != "ERROR" for i, r in enumerate(rep["files"]) if i != 1)

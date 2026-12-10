@@ -74,6 +74,23 @@ def _print_summary(s: dict) -> None:
         print(f"  {v:>4} x {k}")
 
 
+def _exit_code(summary: dict, fail_on: str = "fail") -> int:
+    """0 = every file clean, 1 = something needs attention.
+
+    FAIL and ERROR always count. With ``--fail-on warn`` (for CI gates) WARN
+    and SKIPPED files count too, since both mean "a human has to look"."""
+    sc = summary["status_counts"]
+    bad = sc["FAIL"] + sc["ERROR"]
+    if fail_on == "warn":
+        bad += sc["WARN"] + sc["SKIPPED"]
+    return 1 if bad else 0
+
+
+def _add_exit_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--fail-on", choices=["fail", "warn"], default="fail",
+                   help="exit with status 1 on FAIL/ERROR (default), or also on WARN/SKIPPED ('warn', for CI gates)")
+
+
 # ------------------------------------------------------------------ commands
 def cmd_deidentify(a) -> int:
     from .phi.known import KnownIdentifiers
@@ -95,7 +112,7 @@ def cmd_deidentify(a) -> int:
     _print_summary(rep["summary"])
     print(f"\nReport: {paths['html']}\n        {paths['json']}")
     print(f"\nNote: {DISCLAIMER}")
-    return 0 if rep["summary"]["status_counts"]["FAIL"] + rep["summary"]["status_counts"]["ERROR"] == 0 else 1
+    return _exit_code(rep["summary"], a.fail_on)
 
 
 def _known_from_file(path: str):
@@ -125,6 +142,9 @@ def cmd_audit(a) -> int:
 
     cfg = _cfg(a)
     inputs = discover(a.inputs)
+    if not inputs:
+        print("no DICOM files found", file=sys.stderr)
+        return 2
     extra = _known_from_file(a.known_phi) if a.known_phi else None
     engine = None if a.no_pixels else get_engine("easyocr", cfg.ocr_languages)
     records = []
@@ -135,6 +155,8 @@ def cmd_audit(a) -> int:
         rec = {"index": i, "input_ref": cfg.hmac_hex("path:" + str(src)), "output": str(src.name), "input_bytes": src.stat().st_size, "timings": {}}
         try:
             ds = pydicom.dcmread(str(src), force=True)
+            if "SOPClassUID" not in ds and "PixelData" not in ds:
+                raise ValueError("not a DICOM object (no SOP Class UID or Pixel Data)")
             known = harvest(ds)
             if extra:
                 known.merge(extra)
@@ -161,7 +183,7 @@ def cmd_audit(a) -> int:
     paths = write_reports(rep, Path(a.report_dir))
     _print_summary(rep["summary"])
     print(f"\nReport: {paths['html']}")
-    return 0 if rep["summary"]["status_counts"]["FAIL"] == 0 else 1
+    return _exit_code(rep["summary"], a.fail_on)  # an unreadable file is never "clean"
 
 
 from .verify import PLACEHOLDER_RE as _PLACEHOLDER_RE  # noqa: E402
@@ -180,42 +202,63 @@ def _header_identity_check(ds):
 
 def cmd_scan(a) -> int:
     """Read-only: list detected PHI per file (metadata and pixels)."""
-    import pydicom
-
-    from .phi import detect, harvest
     from .pipeline import discover
-    from .pixel import get_engine, load_pixels, scan_array
-    from .verify import PATTERN_VRS, walk
+    from .pixel import get_engine
 
     cfg = _cfg(a)
+    inputs = discover(a.inputs)
+    if not inputs:
+        print("no DICOM files found", file=sys.stderr)
+        return 2
     engine = None if a.no_pixels else get_engine("easyocr", cfg.ocr_languages)
-    results = []
-    for i, src in enumerate(discover(a.inputs)):
-        ds = pydicom.dcmread(str(src), force=True)
-        known = harvest(ds)
-        meta = []
-        for path, elem in walk(ds):
-            if elem.tag.is_private:
-                meta.append({"path": path, "finding": "private attribute"})
-            elif elem.VR == "PN" and str(elem.value).strip():
-                meta.append({"path": path, "finding": "person name"})
-            elif elem.VR in PATTERN_VRS and str(elem.value).strip():
-                f = detect(str(elem.value), known, include_weak=False)
-                if f:
-                    meta.append({"path": path, "finding": ", ".join(sorted({x.category for x in f}))})
-        pix = []
-        if engine and "PixelData" in ds:
-            arr, _ = load_pixels(ds)
-            sc = scan_array(arr, ds, known, cfg, engine)
-            pix = [d.to_dict(cfg.report_previews) for d in sc.decisions]
-        r = {"file": str(src), "known_identifiers": len(known), "metadata_findings": meta, "pixel_text": pix}
+    results, errors = [], 0
+    for src in inputs:
+        try:
+            r = _scan_one(src, cfg, engine)
+        except Exception as exc:  # report and keep going: one bad file must not hide the rest
+            errors += 1
+            results.append({"file": str(src), "error": f"{type(exc).__name__}: {exc}"})
+            print(f"{src.name}: ERROR {type(exc).__name__}: {exc}")
+            continue
         results.append(r)
+        pix = r["pixel_text"]
         n_phi = sum(1 for d in pix if d["decision"] == "redact")
-        print(f"{src.name}: {len(meta)} metadata finding(s), {n_phi} pixel text region(s) to redact, {len(pix) - n_phi} kept/flagged")
+        print(f"{src.name}: {len(r['metadata_findings'])} metadata finding(s), {n_phi} pixel text region(s) to redact, {len(pix) - n_phi} kept/flagged")
     if a.json:
         Path(a.json).write_text(json.dumps(results, indent=2), encoding="utf-8")
         print(f"wrote {a.json}")
-    return 0
+    if errors:
+        print(f"{errors} file(s) could not be scanned", file=sys.stderr)
+    return 1 if errors else 0
+
+
+def _scan_one(src: Path, cfg: Config, engine) -> dict:
+    import pydicom
+
+    from .phi import detect, harvest
+    from .pixel import load_pixels, scan_array
+    from .verify import PATTERN_VRS, walk
+
+    ds = pydicom.dcmread(str(src), force=True)
+    if "SOPClassUID" not in ds and "PixelData" not in ds:
+        raise ValueError("not a DICOM object (no SOP Class UID or Pixel Data)")
+    known = harvest(ds)
+    meta = []
+    for path, elem in walk(ds):
+        if elem.tag.is_private:
+            meta.append({"path": path, "finding": "private attribute"})
+        elif elem.VR == "PN" and str(elem.value).strip():
+            meta.append({"path": path, "finding": "person name"})
+        elif elem.VR in PATTERN_VRS and str(elem.value).strip():
+            f = detect(str(elem.value), known, include_weak=False)
+            if f:
+                meta.append({"path": path, "finding": ", ".join(sorted({x.category for x in f}))})
+    pix = []
+    if engine and "PixelData" in ds:
+        arr, _ = load_pixels(ds)
+        sc = scan_array(arr, ds, known, cfg, engine)
+        pix = [d.to_dict(cfg.report_previews) for d in sc.decisions]
+    return {"file": str(src), "known_identifiers": len(known), "metadata_findings": meta, "pixel_text": pix}
 
 
 def cmd_synth(a) -> int:
@@ -348,6 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--linkage", help="write input->output mapping CSV here (SENSITIVE: contains original paths)")
     d.add_argument("--previews", help="write before/after PNG previews here (SENSITIVE: 'before' images show PHI)")
     d.add_argument("--known-phi", help="text file of extra identifiers to hunt for (one per line)")
+    _add_exit_args(d)
     _add_cfg_args(d)
     d.set_defaults(func=cmd_deidentify)
 
@@ -363,6 +407,7 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("--report-dir", default="pixelguard_audit")
     au.add_argument("--known-phi", help="text file of identifiers expected to be absent (one per line)")
     au.add_argument("--no-pixels", action="store_true")
+    _add_exit_args(au)
     _add_cfg_args(au)
     au.set_defaults(func=cmd_audit)
 

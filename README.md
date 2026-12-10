@@ -120,9 +120,16 @@ legible to OCR only after neighbouring text has been blacked out, which
 changes the image's contrast. The report records the extra regions and the
 first audit's result.
 
-`FAIL` files are moved to `_quarantine/`. A file that raises an error is
-never written, so the pipeline fails closed. `WARN` means the file passed
+`FAIL` files are moved to `_quarantine/`. `WARN` means the file passed
 but has a review flag.
+
+The pipeline fails closed. Each file is written as `<uid>.dcm.partial`,
+audited, and only then renamed to its final name (or moved to quarantine).
+If anything raises an error along the way, including a crash in the audit
+itself, the partial file is deleted, so the output folder never holds an
+unaudited file. With `--workers`, a worker process that dies (for example,
+out of memory) is recorded as `ERROR` for that file and the batch carries
+on.
 
 **5. Audit trail.** `audit_report.json` and `audit_report.html` record:
 - every tag transformation (path, action, rule, new value);
@@ -170,6 +177,16 @@ pixelguard audit path\to\already_anonymized --report-dir audit_out
 
 # Local web dashboard (http://127.0.0.1:8765)
 pixelguard serve
+```
+
+**Exit codes** (for scripts and CI): `0` means every file is clean, `1`
+means at least one file is `FAIL` or `ERROR` (for `scan`: could not be
+read), and `2` means no DICOM files were found. `deidentify` and `audit`
+accept `--fail-on warn`, which also exits `1` on `WARN` or `SKIPPED` files.
+Use it to block a release until someone has reviewed every flag:
+
+```powershell
+pixelguard audit release_candidate --report-dir audit_out --fail-on warn
 ```
 
 The dashboard can:
@@ -322,7 +339,7 @@ recall needs box annotations, so for external data rely on
 ## Tests
 
 ```powershell
-pytest              # 107 fast tests (fake OCR replays ground truth); CI runs them on Ubuntu and Windows
+pytest              # 114 fast tests (fake OCR replays ground truth); CI runs them on Ubuntu and Windows
 pytest -m ocr       # end-to-end with the real EasyOCR model
 ```
 
