@@ -60,12 +60,20 @@ def _text(value) -> str:
     return str(value)
 
 
+def _un_text(value) -> str:
+    """Printable text runs inside an undeclared-VR value (NUL/padding stripped)."""
+    if not isinstance(value, (bytes, bytearray)):
+        return _text(value)
+    raw = bytes(value).decode("latin-1")
+    return "".join(ch if ch.isprintable() else " " for ch in raw).strip()
+
+
 def audit_metadata(ds: Dataset, known: KnownIdentifiers | None, cfg: Config, *, original_uids: set[str] = frozenset(), pseudonyms: set[str] = frozenset()) -> list[Check]:
     checks: list[Check] = []
     if known is not None and cfg.date_mode == DateMode.KEEP:
         known = known.without_dates()
 
-    leaks, pattern_hits, privates, overlays, uid_leaks = [], [], [], [], []
+    leaks, pattern_hits, privates, overlays, uid_leaks, unknown_attrs = [], [], [], [], [], []
     elements = list(walk(ds))
     if getattr(ds, "file_meta", None) is not None:
         elements += list(walk(ds.file_meta))
@@ -81,15 +89,22 @@ def audit_metadata(ds: Dataset, known: KnownIdentifiers | None, cfg: Config, *, 
                 if v and str(v) in original_uids and not is_standard_uid(str(v)):
                     uid_leaks.append(path)
             continue
-        if vr not in SCANNED_VRS:
+        if vr == "UN":
+            # Undeclared VR: read the raw bytes as text so names and IDs hidden in
+            # unrecognised (or kept private) attributes are still found.
+            if not elem.tag.is_private:
+                unknown_attrs.append(path)
+            text = _un_text(elem.value)
+        elif vr in SCANNED_VRS:
+            text = _text(elem.value)
+        else:
             continue
-        text = _text(elem.value)
         if not text.strip() or text in pseudonyms or path.startswith("DeidentificationMethod") or PLACEHOLDER_RE.match(text.strip().upper()):
             continue  # markers PixelGuard itself adds (method names, DCM code values)
         if known:
             for f in known.find(text):
                 leaks.append({"path": path, "rule": f.rule})
-        if vr in PATTERN_VRS:
+        if vr in PATTERN_VRS or vr == "UN":
             for f in find_patterns(text):
                 if f.strength == "strong":
                     pattern_hits.append({"path": path, "category": f.category, "rule": f.rule})
@@ -103,6 +118,11 @@ def audit_metadata(ds: Dataset, known: KnownIdentifiers | None, cfg: Config, *, 
         Check("metadata.phi_patterns", WARN, f"{len(pattern_hits)} text element(s) match PHI patterns; review", pattern_hits)
         if pattern_hits
         else Check("metadata.phi_patterns", PASS, "no free-text element matches PHI patterns")
+    )
+    checks.append(
+        Check("metadata.unknown_attributes", WARN, f"{len(unknown_attrs)} unrecognised attribute(s) with unknown VR remain; contents could not be interpreted, review", unknown_attrs[:50])
+        if unknown_attrs
+        else Check("metadata.unknown_attributes", PASS, "no unrecognised attributes")
     )
     if privates and not cfg.keep_private_tags:
         checks.append(Check("metadata.private_tags", FAIL, f"{len(privates)} private attribute(s) remain", privates[:50]))

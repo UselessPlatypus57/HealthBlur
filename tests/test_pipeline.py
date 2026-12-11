@@ -171,3 +171,20 @@ def test_crashed_worker_is_recorded_and_batch_continues(synth_dir, tmp_path, mon
     assert rep["files"][1]["status"] == "ERROR" and "worker process failed" in rep["files"][1]["error"]
     assert rep["summary"]["status_counts"]["ERROR"] == 1
     assert all(r["status"] != "ERROR" for i, r in enumerate(rep["files"]) if i != 1)
+
+
+def test_duplicate_sop_instances_are_flagged(synth_dir, gt_engine, truths, tmp_path):
+    import shutil
+
+    src = synth_dir / sorted(f for f, t in truths.items() if not t["naive_anonymized"])[0]
+    d = tmp_path / "in"
+    d.mkdir()
+    shutil.copy(src, d / "a.dcm")
+    shutil.copy(src, d / "b.dcm")  # same SOP Instance UID, e.g. exported twice
+    rep = run_batch(discover([d]), tmp_path / "out", Config(), engine=gt_engine)
+    assert len({r["output"] for r in rep["files"]}) == 1
+    for r in rep["files"]:
+        dup = next(c for c in r["checks"] if c["id"] == "output.duplicate_instance")
+        assert dup["status"] == "WARN" and r["status"] in ("WARN", "FAIL")
+    assert rep["summary"]["check_issues"]["WARN:output.duplicate_instance"] == 2
+    assert len(list((tmp_path / "out").rglob("*.dcm"))) == 1

@@ -134,3 +134,43 @@ def test_age_over_89_generalized():
     ds.PatientName = "X^Y"
     _run(ds, Config())
     assert ds.PatientAge == "090Y"
+
+
+def _with_unknown_attribute(path, tmp_path):
+    """Add a public attribute pydicom does not know and round-trip through
+    Implicit VR, so it is read back as raw bytes with VR 'UN'."""
+    import io
+    import warnings
+
+    from pydicom.uid import ImplicitVRLittleEndian
+
+    ds = pydicom.dcmread(str(path))
+    if ds.file_meta.TransferSyntaxUID.is_compressed:
+        ds.decompress()
+    ds.add_new(0x00109999, "LO", f"{ds.PatientName} {ds.PatientID}")
+    ds.file_meta.TransferSyntaxUID = ImplicitVRLittleEndian
+    buf = io.BytesIO()
+    ds.save_as(buf, enforce_file_format=True)
+    buf.seek(0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        out = pydicom.dcmread(buf)
+    assert out[0x00109999].VR == "UN"
+    return out
+
+
+def test_unknown_vr_attribute_is_removed(full_files, tmp_path):
+    ds = _with_unknown_attribute(full_files[0], tmp_path)
+    res, _ = _run(ds, Config())
+    assert 0x00109999 not in ds
+    ch = next(c for c in res.changes if c.tag == "(0010,9999)")
+    assert ch.action == "removed" and "unknown VR" in ch.reason
+
+
+def test_audit_reads_names_hidden_in_unknown_vr_attributes(full_files, tmp_path):
+    ds = _with_unknown_attribute(full_files[0], tmp_path)
+    known = harvest(ds)
+    checks = {c.id: c for c in audit_metadata(ds, known, Config())}
+    leak = checks["metadata.known_identifiers"]
+    assert leak.status == "FAIL" and any(d["path"] == "(0010,9999)" for d in leak.details)
+    assert checks["metadata.unknown_attributes"].status == "WARN"

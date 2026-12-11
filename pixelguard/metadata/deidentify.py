@@ -143,6 +143,10 @@ class MetadataDeidentifier:
                     rule = "U"
                 elif vr == "PN":
                     rule = "X"
+                elif vr == "UN":
+                    # Not in the data dictionary and stored without a declared VR:
+                    # the bytes can be anything (often text), so they cannot be judged safe.
+                    rule = "X"
                 elif vr in ("DA", "DT"):
                     rule = "DATE"
                 elif vr == "TM":
@@ -151,7 +155,9 @@ class MetadataDeidentifier:
                     rule = "C"
                 else:
                     rule = "K"
-            reason_src = "PS3.15 Basic Profile" if kw in RULES else "catch-all rule"
+            reason_src = ("PS3.15 Basic Profile" if kw in RULES
+                          else "unrecognised attribute with unknown VR (contents cannot be checked)" if vr == "UN"
+                          else "catch-all rule")
 
             if rule == "X":
                 self._log(path, elem, "removed", reason_src, old=vr != "SQ")

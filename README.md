@@ -85,6 +85,9 @@ pixel stage looks for those exact strings and tolerates OCR slips
 - Remove, empty, pseudonymize or remap-UID per attribute.
 - Catch-all rules cover every person-name (PN) value, all private tags,
   overlay planes and curves.
+- Attributes that are not in the DICOM data dictionary and were stored
+  without a declared VR (read as `UN`, raw bytes) are removed. Their contents
+  can't be interpreted, so they can't be judged safe.
 - Descriptors (series and study descriptions, protocol name) are kept unless
   PHI is detected in them.
 - Nested sequences are processed recursively.
@@ -106,12 +109,14 @@ sequences and file meta, and re-runs OCR on the output pixels. Checks:
 
 | check | fails when |
 |---|---|
-| `metadata.known_identifiers` | any harvested identifier value is still in any element |
+| `metadata.known_identifiers` | any harvested identifier value is still in any element (raw `UN` bytes are decoded and searched too) |
+| `metadata.unknown_attributes` (WARN) | unrecognised attributes with an unknown VR remain |
 | `metadata.private_tags` / `metadata.overlays` | private attributes or overlay planes remain |
 | `metadata.uids` | any original instance UID remains |
 | `pixel.residual_text` | re-OCR still reads text matching a PHI rule (FAIL) or unrecognised text (WARN) |
 | `pixel.integrity` | pixels outside redaction boxes changed |
 | `risk.*` (WARN) | the header declares burned-in annotation but no text was found; high-risk modality (US, SC, OT…) with no text found; frames were sampled without temporal projections; weak redaction method |
+| `output.duplicate_instance` (WARN) | two inputs share a SOP Instance UID, so they map to one output file and only one copy is kept (usually a duplicated export; occasionally two different images wrongly given the same UID) |
 
 **Remediation:** if the audit still reads PHI in the output (or, under the
 conservative policy, any unrecognised text), PixelGuard redacts exactly
@@ -123,7 +128,8 @@ first audit's result.
 `FAIL` files are moved to `_quarantine/`. `WARN` means the file passed
 but has a review flag.
 
-The pipeline fails closed. Each file is written as `<uid>.dcm.partial`,
+The pipeline fails closed. Each file is first written as a `.partial` file
+(named per worker and input, so parallel workers never share one),
 audited, and only then renamed to its final name (or moved to quarantine).
 If anything raises an error along the way, including a crash in the audit
 itself, the partial file is deleted, so the output folder never holds an
@@ -339,7 +345,7 @@ recall needs box annotations, so for external data rely on
 ## Tests
 
 ```powershell
-pytest              # 114 fast tests (fake OCR replays ground truth); CI runs them on Ubuntu and Windows
+pytest              # 117 fast tests (fake OCR replays ground truth); CI runs them on Ubuntu and Windows
 pytest -m ocr       # end-to-end with the real EasyOCR model
 ```
 

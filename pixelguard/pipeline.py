@@ -138,7 +138,9 @@ def process_file(src: Path, out_root: Path, cfg: Config, engine: OCREngine | Non
         rel = Path(meta.pseudo_patient_id) / f"{ds.SOPInstanceUID}.dcm"
         dst = out_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dst.parent / (dst.name + ".partial")
+        # Unique per process and input, so two inputs that share a SOP Instance
+        # UID never write to the same partial file in parallel.
+        tmp = dst.parent / f"{dst.name}.{os.getpid()}-{index}.partial"
         ds.save_as(str(tmp), enforce_file_format=True)
         timings["write"] = time.perf_counter() - t
 
@@ -275,6 +277,7 @@ def run_batch(inputs: list[Path], out_root: Path, cfg: Config, *, engine: OCREng
                 progress(i + 1, len(inputs), rec)
 
     records.sort(key=lambda r: r["index"])
+    _flag_duplicate_instances(records)
     elapsed = time.perf_counter() - t0
     if linkage_path is not None:
         _write_linkage(linkage_path, inputs, records)
@@ -288,6 +291,30 @@ def run_batch(inputs: list[Path], out_root: Path, cfg: Config, *, engine: OCREng
         "summary": summarize(records, elapsed),
         "files": records,
     }
+
+
+def _flag_duplicate_instances(records: list[dict]) -> None:
+    """Inputs that share a SOP Instance UID map to the same output file, so
+    only one copy survives. That is usually a duplicated export, but it can
+    also be two different images wrongly given the same UID; say so."""
+    groups: dict[str, list[dict]] = {}
+    for r in records:
+        out = r.get("output")
+        if out:
+            key = out[len("_quarantine/"):] if out.startswith("_quarantine/") else out
+            groups.setdefault(key, []).append(r)
+    for same in groups.values():
+        if len(same) < 2:
+            continue
+        idx = [r["index"] for r in same]
+        for r in same:
+            others = ", ".join(str(i) for i in idx if i != r["index"])
+            r["checks"].append(Check(
+                "output.duplicate_instance", WARN,
+                f"same SOP Instance UID as input(s) #{others}; they share one output file, so only one copy is kept",
+                idx).to_dict())
+            if r["status"] == PASS:
+                r["status"] = WARN
 
 
 def _crashed_record(index: int, src: Path, cfg: Config, exc: BaseException) -> dict:
