@@ -135,7 +135,7 @@ def cmd_audit(a) -> int:
     import pydicom
 
     from .phi import harvest
-    from .pipeline import discover, summarize
+    from .pipeline import discover, scrub_paths, summarize
     from .pixel import get_engine
     from .report import write_reports
     from .verify import audit_metadata, audit_pixels, overall
@@ -172,7 +172,7 @@ def cmd_audit(a) -> int:
             rec["checks"] = [c.to_dict() for c in checks]
             rec["status"] = overall(checks)
         except Exception as exc:
-            rec["status"], rec["error"], rec["checks"] = "ERROR", f"{type(exc).__name__}: {exc}", []
+            rec["status"], rec["error"], rec["checks"] = "ERROR", scrub_paths(f"{type(exc).__name__}: {exc}", src), []
         rec["timings"]["total"] = round(time.perf_counter() - t, 4)
         records.append(rec)
         _progress(i + 1, len(inputs), rec)

@@ -95,3 +95,26 @@ def test_merged_clinical_tokens(text):
 @pytest.mark.parametrize("text", ["SEMA", "TRISTAN", "MRN1234567", "A1234567", "LEE2"])
 def test_merged_token_rule_does_not_whitelist_names_or_ids(text):
     assert not is_clinical_text(text)
+
+
+def test_harvest_walks_nested_sequences():
+    from pydicom.dataset import Dataset
+    from pydicom.sequence import Sequence
+
+    from pixelguard.phi import harvest
+
+    ds = Dataset()
+    ds.PatientName = "Doe^John"
+    step = Dataset()
+    step.ScheduledPerformingPhysicianName = "Okonkwo^Adaeze"  # PN not in any fixed list
+    step.ScheduledProcedureStepID = "SPS4471902"
+    req = Dataset()
+    req.AccessionNumber = "ACC7781234"
+    ds.ScheduledProcedureStepSequence = Sequence([step])
+    ds.RequestAttributesSequence = Sequence([req])
+    known = harvest(ds)
+    values = {v.value for v in known.values}
+    assert {"OKONKWO", "ADAEZE", "SPS4471902", "ACC7781234"} <= values
+    # ...so the pixel stage and the audit can match them in burned-in text
+    assert known.find("Ref: Dr ADAEZE OKONKWO")
+    assert known.find("ACC 7781234")

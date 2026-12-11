@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pydicom
 
@@ -188,3 +189,22 @@ def test_duplicate_sop_instances_are_flagged(synth_dir, gt_engine, truths, tmp_p
         assert dup["status"] == "WARN" and r["status"] in ("WARN", "FAIL")
     assert rep["summary"]["check_issues"]["WARN:output.duplicate_instance"] == 2
     assert len(list((tmp_path / "out").rglob("*.dcm"))) == 1
+
+
+def test_error_reports_do_not_reveal_input_paths(tmp_path):
+    from pixelguard.pipeline import scrub_paths, summarize
+
+    patient_dir = tmp_path / "DOE_JOHN_19620304"
+    patient_dir.mkdir()
+    missing = patient_dir / "SMITH_JANE.dcm"  # vanished between discovery and processing
+    rec = process_file(missing, tmp_path / "out", Config(), None)
+    assert rec["status"] == "ERROR" and "FileNotFoundError" in rec["error"]
+    blob = rec["error"] + rec["traceback"]
+    assert "DOE_JOHN" not in blob and "SMITH_JANE" not in blob and "<input>" in rec["error"]
+    paths = write_reports({"version": "t", "started_utc": "", "elapsed_seconds": 0, "disclaimer": "", "config": {},
+                           "summary": summarize([rec], 1.0),
+                           "files": [rec]}, tmp_path / "rep")
+    for p in paths.values():
+        assert "DOE_JOHN" not in p.read_text(encoding="utf-8")
+    # whole words only: unrelated text survives
+    assert scrub_paths("metadata failed for C:/x/data/a.dcm", Path("C:/x/data/a.dcm")) == "metadata failed for <input>"

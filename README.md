@@ -49,7 +49,11 @@ read ─► harvest identifiers ─► pixel stage ─► metadata stage ─► 
 the patient's name tokens, IDs, accession numbers, institution and dates in a
 dozen formats from the header. Most burned-in PHI repeats these values, so the
 pixel stage looks for those exact strings and tolerates OCR slips
-(`275O5O51` → `27505051`, `THORNBURV` → `THORNBURY`).
+(`275O5O51` → `27505051`, `THORNBURV` → `THORNBURY`). It walks the whole
+header, including nested sequences, and treats every person-name (PN) value
+as a name. A scheduled physician in `ScheduledProcedureStepSequence`, or an
+accession number that appears only in `RequestAttributesSequence`, is
+searched for too.
 
 **2. Pixel stage.**
 - Every frame is rendered to 8 bits in two ways (full range and the stored
@@ -145,7 +149,11 @@ on.
 The reports **never contain original values**. A removed value is
 identified only by a keyed HMAC and its length. Output paths are built from
 pseudonyms and new UIDs. Input file names, which often contain patient
-names, are written only to an optional `--linkage` CSV.
+names, are written only to an optional `--linkage` CSV. Error messages and
+tracebacks quote paths verbatim (for example, `No such file or directory:
+'…\DOE_JOHN_19620304\…'`). The input's path, folder names and file name
+are replaced with `<input>`, `<dir>` and `<input-name>` before an error
+reaches a report.
 
 ## Install
 
@@ -345,7 +353,7 @@ recall needs box annotations, so for external data rely on
 ## Tests
 
 ```powershell
-pytest              # 117 fast tests (fake OCR replays ground truth); CI runs them on Ubuntu and Windows
+pytest              # 119 fast tests (fake OCR replays ground truth); CI runs them on Ubuntu and Windows
 pytest -m ocr       # end-to-end with the real EasyOCR model
 ```
 

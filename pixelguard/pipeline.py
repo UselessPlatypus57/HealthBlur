@@ -13,6 +13,7 @@ left by a killed process are never picked up as DICOM input.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import time
 import traceback
@@ -203,8 +204,8 @@ def process_file(src: Path, out_root: Path, cfg: Config, engine: OCREngine | Non
     except Exception as exc:  # fail closed: never leave an unaudited file behind
         rec["status"] = "ERROR"
         rec["output"] = None
-        rec["error"] = f"{type(exc).__name__}: {exc}"
-        rec["traceback"] = traceback.format_exc(limit=4)
+        rec["error"] = scrub_paths(f"{type(exc).__name__}: {exc}", src)
+        rec["traceback"] = scrub_paths(traceback.format_exc(limit=4), src)
         if tmp is not None:
             try:
                 tmp.unlink(missing_ok=True)
@@ -216,6 +217,32 @@ def process_file(src: Path, out_root: Path, cfg: Config, engine: OCREngine | Non
         for k in list(timings):
             timings[k] = round(timings[k], 4)
     return rec
+
+
+def scrub_paths(text: str, src: Path) -> str:
+    """Remove the input's path from error text before it goes into a report.
+
+    Reports identify inputs only by a keyed hash because folder and file
+    names often carry patient names, MRNs or dates (``DOE_JOHN_19620304/``).
+    OS errors and tracebacks quote the path verbatim, so strip it: the full
+    path in its usual spellings first, then each folder name and the file
+    name wherever they appear as a whole word."""
+    if not text:
+        return text
+    src = Path(src)
+    forms: set[str] = set()
+    for p in {str(src), str(src.absolute()), str(src.resolve())}:
+        forms |= {p, p.replace("\\", "/"), p.replace("\\", "\\\\")}
+    for f in sorted(forms, key=len, reverse=True):
+        if len(f) > 3:
+            text = text.replace(f, "<input>")
+    resolved = src.resolve()
+    parts = {resolved.name: "<input-name>", resolved.stem: "<input-name>"}
+    parts.update({p: "<dir>" for p in resolved.parent.parts[1:]})
+    for part, label in sorted(parts.items(), key=lambda kv: -len(kv[0])):
+        if len(part) >= 3:
+            text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(part)}(?![A-Za-z0-9])", label, text)
+    return text
 
 
 def _rmdir_if_empty(p: Path) -> None:
@@ -329,7 +356,7 @@ def _crashed_record(index: int, src: Path, cfg: Config, exc: BaseException) -> d
         "metadata_changes": [],
         "pixel": None,
         "timings": {"total": 0.0},
-        "error": f"worker process failed: {type(exc).__name__}: {exc}",
+        "error": scrub_paths(f"worker process failed: {type(exc).__name__}: {exc}", src),
     }
 
 

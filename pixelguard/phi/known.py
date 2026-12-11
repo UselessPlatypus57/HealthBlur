@@ -30,7 +30,10 @@ NAME_TAGS = (
     "ReferringPhysicianName", "PerformingPhysicianName", "NameOfPhysiciansReadingStudy",
     "OperatorsName", "PhysiciansOfRecord", "RequestingPhysician", "ResponsiblePerson",
 )
-ID_TAGS = ("PatientID", "OtherPatientIDs", "AccessionNumber", "StudyID", "AdmissionID", "DeviceSerialNumber", "StationName", "MedicalRecordLocator")
+ID_TAGS = ("PatientID", "OtherPatientIDs", "AccessionNumber", "StudyID", "AdmissionID", "DeviceSerialNumber", "StationName", "MedicalRecordLocator",
+           # usually found inside request / procedure-step sequences
+           "RequestedProcedureID", "ScheduledProcedureStepID", "PerformedProcedureStepID",
+           "PlacerOrderNumberImagingServiceRequest", "FillerOrderNumberImagingServiceRequest")
 DATE_TAGS = ("PatientBirthDate", "StudyDate", "SeriesDate", "AcquisitionDate", "ContentDate")
 TEXT_TAGS = ("InstitutionName", "InstitutionAddress", "PatientAddress", "PatientTelephoneNumbers", "InstitutionalDepartmentName", "ReferringPhysicianAddress")
 
@@ -88,30 +91,34 @@ class KnownIdentifiers:
 
 
 def harvest(ds: Dataset) -> KnownIdentifiers:
+    """Collect identifiers from every level of the header.
+
+    Identifiers often sit only inside sequences (a scheduled physician in
+    ScheduledProcedureStepSequence, an accession number in
+    RequestAttributesSequence, other MRNs in OtherPatientIDsSequence), so the
+    whole tree is walked. Every person-name (PN) value counts as a name, the
+    same catch-all the metadata stage uses to remove them."""
     known = KnownIdentifiers()
-    for kw in NAME_TAGS:
-        for val in _values(ds, kw):
-            _add_name(known, val, kw)
-    for kw in ID_TAGS:
-        for val in _values(ds, kw):
-            c = _compact(val)
-            if c not in _PLACEHOLDERS and len(c) >= 5:
-                known.add(c, kw, "id")
-    for kw in DATE_TAGS:
-        for val in _values(ds, kw):
-            for fmt in date_variants(val):
-                known.add(fmt, kw, "date")
-    for kw in TEXT_TAGS:
-        for val in _values(ds, kw):
-            c = _compact(val)
-            if c not in _PLACEHOLDERS and len(c) >= 6:
-                known.add(c, kw, "text")
-    # Sequences (e.g. OtherPatientIDsSequence) hold more IDs.
-    for item in getattr(ds, "OtherPatientIDsSequence", []) or []:
-        for val in _values(item, "PatientID"):
-            c = _compact(val)
-            if c not in _PLACEHOLDERS and len(c) >= 5:
-                known.add(c, "OtherPatientIDsSequence", "id")
+    for elem in ds.iterall():
+        kw = elem.keyword or ""
+        source = kw or f"({elem.tag.group:04X},{elem.tag.element:04X})"
+        if elem.VR == "PN" or kw in NAME_TAGS:
+            for val in _elem_values(elem):
+                _add_name(known, val, source)
+        elif kw in ID_TAGS:
+            for val in _elem_values(elem):
+                c = _compact(val)
+                if c not in _PLACEHOLDERS and len(c) >= 5:
+                    known.add(c, kw, "id")
+        elif kw in DATE_TAGS:
+            for val in _elem_values(elem):
+                for fmt in date_variants(val):
+                    known.add(fmt, kw, "date")
+        elif kw in TEXT_TAGS:
+            for val in _elem_values(elem):
+                c = _compact(val)
+                if c not in _PLACEHOLDERS and len(c) >= 6:
+                    known.add(c, kw, "text")
     return known
 
 
@@ -145,11 +152,9 @@ def date_variants(da: str) -> list[str]:
     return sorted(out)
 
 
-def _values(ds: Dataset, keyword: str) -> list[str]:
-    if keyword not in ds:
-        return []
-    v = ds.data_element(keyword).value
-    if v is None:
+def _elem_values(elem) -> list[str]:
+    v = elem.value
+    if v is None or isinstance(v, (bytes, bytearray)) or elem.VR == "SQ":
         return []
     if isinstance(v, (list, tuple)) or v.__class__.__name__ == "MultiValue":
         return [str(x) for x in v if str(x).strip()]
