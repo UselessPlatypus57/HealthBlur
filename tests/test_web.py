@@ -145,3 +145,25 @@ def test_restart_clears_uploads_of_interrupted_runs(tmp_path):
     j = c.get("/api/jobs/old-run").json()
     assert j["state"] == "interrupted" and j["uploads_deleted"] is True
     assert not (root / "input").exists()
+
+
+def test_download_waits_for_the_run_and_excludes_quarantine(tmp_path, synth_dir):
+    import io
+    import zipfile
+
+    app = create_app(tmp_path / "jobs", engine=StaticOCREngine())
+    c = TestClient(app, base_url="http://127.0.0.1:8765")
+    pending = app.state.jobs.create({"policy": "conservative", "redact": "fill", "dates": "remove", "metadata_only": False}, "not started")
+    assert c.get(f"/api/jobs/{pending['id']}/download.zip").status_code == 409  # never an incomplete ZIP
+
+    jid = c.post("/api/demo", data={"n": 2}).json()["id"]
+    assert _wait(c, jid)["state"] == "done"
+    q = tmp_path / "jobs" / jid / "output" / "_quarantine" / "P1" / "failed.dcm"
+    q.parent.mkdir(parents=True)
+    q.write_bytes(b"failed the audit")
+    r = c.get(f"/api/jobs/{jid}/download.zip")
+    assert r.status_code == 200 and int(r.headers["content-length"]) == len(r.content)
+    names = zipfile.ZipFile(io.BytesIO(r.content)).namelist()
+    assert "report/audit_report.json" in names and sum(n.endswith(".dcm") for n in names) == 2
+    assert not any("_quarantine" in n for n in names)
+    assert not list((tmp_path / "jobs").glob("tmp*"))  # spooled file cleaned up

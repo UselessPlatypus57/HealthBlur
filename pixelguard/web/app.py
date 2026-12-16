@@ -7,10 +7,10 @@ including the "before" previews, are deleted after a retention period."""
 
 from __future__ import annotations
 
-import io
 import json
 import queue
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -332,19 +332,38 @@ def create_app(workdir: Path, engine=None, *, allowed_hosts=LOOPBACK_HOSTS, max_
 
     @app.get("/api/jobs/{jid}/download.zip")
     def download(jid: str):
-        job_or_404(jid)
+        job = job_or_404(jid)
+        if job["state"] != "done":
+            # A running job's output folder is incomplete; an errored one may be empty.
+            raise HTTPException(409, f"run is {job['state']}; download is available once it is done")
         out = jm.workdir / jid / "output"
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            for f in out.rglob("*.dcm"):
-                if "_quarantine" in f.parts:
-                    continue
-                z.write(f, f.relative_to(out))
-            rp = jm.workdir / jid / "report"
-            for f in rp.glob("audit_report.*"):
-                z.write(f, f"report/{f.name}")
-        buf.seek(0)
-        return StreamingResponse(buf, media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="pixelguard_{jid}.zip"'})
+        # Spool to disk past 32 MB: a multi-GB study must not be built in RAM.
+        buf = tempfile.SpooledTemporaryFile(max_size=32 << 20, dir=jm.workdir)
+        try:
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for f in sorted(out.rglob("*.dcm")):
+                    if "_quarantine" in f.relative_to(out).parts:
+                        continue
+                    z.write(f, f.relative_to(out))
+                rp = jm.workdir / jid / "report"
+                for f in rp.glob("audit_report.*"):
+                    z.write(f, f"report/{f.name}")
+            size = buf.tell()
+        except BaseException:
+            buf.close()
+            raise
+
+        def chunks():
+            try:
+                buf.seek(0)
+                while chunk := buf.read(1 << 20):
+                    yield chunk
+            finally:
+                buf.close()  # deletes the spooled file
+
+        return StreamingResponse(chunks(), media_type="application/zip",
+                                 headers={"Content-Disposition": f'attachment; filename="pixelguard_{jid}.zip"',
+                                          "Content-Length": str(size), "Cache-Control": "no-store"})
 
     @app.delete("/api/jobs/{jid}")
     def delete(jid: str):

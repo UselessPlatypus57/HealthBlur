@@ -60,3 +60,66 @@ def test_padding_does_not_clip_kept_clinical_text():
     assert not m[22:30, 10:60].any()  # clinical label untouched
     m2 = build_mask((64, 64), [phi], cfg)
     assert m2[22:24, 10:60].any()  # without the carve-out padding would clip it
+
+
+def _hidden_bits_file(tmp_path, signed=False):
+    """A 12-of-16-bit image with an 'embedded overlay' painted into bit 15."""
+    import pydicom
+    from pydicom.dataset import Dataset, FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+
+    ds = Dataset()
+    ds.file_meta = FileMetaDataset()
+    ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds.SOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
+    ds.SOPInstanceUID = generate_uid()
+    ds.file_meta.MediaStorageSOPClassUID = ds.SOPClassUID
+    ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
+    ds.PatientName, ds.PatientID, ds.Modality = "Doe^John", "MRN5551234", "CT"
+    ds.Rows = ds.Columns = 64
+    ds.BitsAllocated, ds.BitsStored, ds.HighBit = 16, 12, 11
+    ds.PixelRepresentation = 1 if signed else 0
+    ds.SamplesPerPixel, ds.PhotometricInterpretation = 1, "MONOCHROME2"
+    if signed:
+        px = np.full((64, 64), -500, np.int16).view(np.uint16).copy()  # sign-extended: legitimate
+    else:
+        px = np.full((64, 64), 1000, np.uint16)
+    px[10:14, 10:40] = (px[10:14, 10:40] & 0x0FFF) | (1 << 14)  # hidden 'text' block in spare bits
+    ds.PixelData = px.tobytes()
+    path = tmp_path / ("signed.dcm" if signed else "hidden.dcm")
+    ds.save_as(str(path), enforce_file_format=True)
+    return pydicom.dcmread(str(path)), path
+
+
+def test_audit_finds_data_hidden_in_unused_bits(tmp_path):
+    from pixelguard.verify import audit_unused_bits
+
+    ds, _ = _hidden_bits_file(tmp_path)
+    c = audit_unused_bits(ds)
+    assert c.status == "WARN" and c.details[0]["pixels"] == 4 * 30
+    # the decoded image looks clean: decoders mask the spare bits away
+    assert int(ds.pixel_array.max()) == 1000
+
+
+def test_sign_extension_is_not_flagged(tmp_path):
+    from pixelguard.verify import audit_unused_bits
+
+    ds, _ = _hidden_bits_file(tmp_path, signed=True)
+    c = audit_unused_bits(ds)
+    assert c.status == "WARN" and c.details[0]["pixels"] == 4 * 30  # only the hidden block, not the -500 background
+    ds.PixelData = np.full((64, 64), -500, np.int16).tobytes()
+    assert audit_unused_bits(ds).status == "PASS"
+
+
+def test_pixel_cleaning_clears_unused_bits(tmp_path, gt_engine):
+    import pydicom
+
+    from pixelguard.config import Config
+    from pixelguard.pipeline import process_file
+
+    _, path = _hidden_bits_file(tmp_path)
+    rec = process_file(path, tmp_path / "out", Config(), gt_engine)
+    bits = next(c for c in rec["checks"] if c["id"] == "pixel.unused_bits")
+    assert bits["status"] == "PASS"
+    out = pydicom.dcmread(str(tmp_path / "out" / rec["output"]))
+    assert not (np.frombuffer(out.PixelData, np.uint16) >> 12).any()

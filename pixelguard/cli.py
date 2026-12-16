@@ -138,7 +138,7 @@ def cmd_audit(a) -> int:
     from .pipeline import discover, scrub_paths, summarize
     from .pixel import get_engine
     from .report import write_reports
-    from .verify import audit_metadata, audit_pixels, overall
+    from .verify import audit_metadata, audit_pixels, audit_unused_bits, overall
 
     cfg = _cfg(a)
     inputs = discover(a.inputs)
@@ -168,7 +168,10 @@ def cmd_audit(a) -> int:
             checks = audit_metadata(ds, None, cfg)
             if len(known):
                 checks.insert(0, _header_identity_check(ds))
-            checks += audit_pixels(ds, known, cfg, engine, original_flags=flags) if engine else []
+            if engine:
+                checks += audit_pixels(ds, known, cfg, engine, original_flags=flags)
+            elif (bits := audit_unused_bits(ds)) is not None:  # needs no OCR
+                checks.append(bits)
             rec["checks"] = [c.to_dict() for c in checks]
             rec["status"] = overall(checks)
         except Exception as exc:

@@ -144,17 +144,59 @@ def audit_metadata(ds: Dataset, known: KnownIdentifiers | None, cfg: Config, *, 
     return checks
 
 
+def audit_unused_bits(ds: Dataset) -> Check | None:
+    """Look for data hidden in the unused high bits of uncompressed pixels.
+
+    With BitsStored < BitsAllocated (e.g. 12 of 16) the spare bits are
+    invisible: decoders mask them off, so viewers and OCR never show them.
+    Retired "embedded overlays" stored burned-in annotations there, and
+    some devices still do. Removing the 60xx overlay attributes leaves the
+    bits in place, so the raw bytes are checked here. Sign extension of
+    signed pixels (spare bits all equal to the sign bit) is allowed.
+    Returns None when the check does not apply."""
+    import numpy as np
+
+    if "PixelData" not in ds:
+        return None
+    fm = getattr(ds, "file_meta", None)
+    ts = fm.get("TransferSyntaxUID") if fm is not None else None
+    if ts is not None and (ts.is_compressed or not ts.is_little_endian):
+        return None
+    ba, bs = int(ds.get("BitsAllocated", 0) or 0), int(ds.get("BitsStored", 0) or 0)
+    hb = int(ds.HighBit) if ds.get("HighBit") is not None else bs - 1
+    if ba not in (16, 32) or not 0 < bs < ba or hb != bs - 1:
+        return None
+    raw = ds.PixelData
+    dtype = np.uint16 if ba == 16 else np.uint32
+    n = len(raw) // np.dtype(dtype).itemsize
+    px = np.frombuffer(raw, dtype=dtype, count=n)
+    high = px >> bs
+    full = (1 << (ba - bs)) - 1
+    stray = high != 0
+    if int(ds.get("PixelRepresentation", 0) or 0) == 1:
+        sign = (px >> (bs - 1)) & 1
+        stray &= ~((high == full) & (sign == 1))
+    count = int(np.count_nonzero(stray))
+    if count:
+        return Check("pixel.unused_bits", WARN,
+                     f"{count} pixel(s) carry data in the {ba - bs} unused high bit(s) (above BitsStored={bs}); "
+                     "embedded overlays can hide burned-in annotations there, invisible to viewers and OCR",
+                     [{"pixels": count, "bits_allocated": ba, "bits_stored": bs}])
+    return Check("pixel.unused_bits", PASS, f"no data in the unused high bits (BitsStored={bs} of {ba})")
+
+
 def audit_pixels(ds: Dataset, known: KnownIdentifiers | None, cfg: Config, engine: OCREngine | None, *, pixel_result=None, original_scan=None, original_flags: dict | None = None) -> list[Check]:
-    checks: list[Check] = []
     flags = original_flags or {}
     if "PixelData" not in ds:
         return [Check("pixel.residual_text", PASS, "no pixel data")]
+    bits = audit_unused_bits(ds)  # before decoding: load_pixels may rewrite the dataset
+    checks: list[Check] = [bits] if bits else []
     if engine is None or not cfg.verify_pixels:
-        return [Check("pixel.residual_text", WARN, "pixel re-scan disabled; burned-in text not verified")]
+        return checks + [Check("pixel.residual_text", WARN, "pixel re-scan disabled; burned-in text not verified")]
     try:
         arr, _ = load_pixels(ds)
     except UnsupportedPixelData as exc:
-        return [Check("pixel.residual_text", FAIL, f"pixel data could not be decoded ({exc}); burned-in text cannot be ruled out")]
+        return checks + [Check("pixel.residual_text", FAIL, f"pixel data could not be decoded ({exc}); burned-in text cannot be ruled out")]
 
     scan = scan_array(arr, ds, known, cfg, engine)
     leaks, unknown, low = [], [], []

@@ -119,6 +119,7 @@ sequences and file meta, and re-runs OCR on the output pixels. Checks:
 | `metadata.uids` | any original instance UID remains |
 | `pixel.residual_text` | re-OCR still reads text matching a PHI rule (FAIL) or unrecognised text (WARN) |
 | `pixel.integrity` | pixels outside redaction boxes changed |
+| `pixel.unused_bits` (WARN) | uncompressed pixels have data in the spare high bits (e.g. bits 12–15 of a 12-bit image). Decoders mask these bits, so viewers and OCR never show them, and retired *embedded overlays* hid annotations there. Sign extension is allowed. Pixel cleaning rewrites the pixels and always clears these bits; the check matters most for `--metadata-only` output and for `pixelguard audit` of data that another tool anonymized. It needs no OCR, so it also runs with `--no-pixels` |
 | `risk.*` (WARN) | the header declares burned-in annotation but no text was found; high-risk modality (US, SC, OT…) with no text found; frames were sampled without temporal projections; weak redaction method |
 | `output.duplicate_instance` (WARN) | two inputs share a SOP Instance UID, so they map to one output file and only one copy is kept (usually a duplicated export; occasionally two different images wrongly given the same UID) |
 
@@ -209,7 +210,9 @@ The dashboard can:
   redacted, kept and flagged text, and dashed boxes for anything the audit
   still reads;
 - list the audit checks and the metadata changes;
-- download the clean files (quarantined files are excluded).
+- download the clean files once a run has finished (quarantined files are
+  excluded). The ZIP is spooled to disk rather than built in memory, so large
+  studies don't exhaust RAM.
 
 Because the dashboard holds PHI (uploads and "before" previews), it is
 locked to this machine:
@@ -353,7 +356,7 @@ recall needs box annotations, so for external data rely on
 ## Tests
 
 ```powershell
-pytest              # 119 fast tests (fake OCR replays ground truth); CI runs them on Ubuntu and Windows
+pytest              # 123 fast tests (fake OCR replays ground truth); CI runs them on Ubuntu and Windows
 pytest -m ocr       # end-to-end with the real EasyOCR model
 ```
 
